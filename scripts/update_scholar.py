@@ -25,6 +25,7 @@ import re
 import sys
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date
@@ -70,14 +71,22 @@ def get_json(url, headers=None, timeout=90):
 
 # ---------------------------------------------------------------- Google Scholar via SerpAPI
 def scholar_profile():
-    key_ = os.environ.get("SERPAPI_KEY")
+    key_ = (os.environ.get("SERPAPI_KEY") or "").strip().strip('"').strip("'")
     if not key_:
         raise SystemExit("The SERPAPI_KEY secret is not set, so Google Scholar could not be read. Nothing was changed.")
     metrics, articles, start = {}, [], 0
     while True:
         q = urllib.parse.urlencode({"engine": "google_scholar_author", "author_id": SCHOLAR_USER, "hl": "en",
                                     "sort": "pubdate", "num": 100, "start": start, "api_key": key_})
-        js = get_json("https://serpapi.com/search.json?" + q)
+        try:
+            js = get_json("https://serpapi.com/search.json?" + q)
+        except urllib.error.HTTPError as ex:
+            if ex.code == 401:
+                raise SystemExit("SerpAPI did not accept the key (401 Unauthorized). Copy the key again from "
+                                 "https://serpapi.com/manage-api-key and update the SERPAPI_KEY secret. Nothing was changed.")
+            if ex.code == 429:
+                raise SystemExit("SerpAPI's monthly search limit is used up. Nothing was changed; it works again next month.")
+            raise SystemExit(f"SerpAPI returned HTTP {ex.code}. Nothing was changed.")
         if "error" in js:
             raise SystemExit(f"SerpAPI: {js['error']}. Nothing was changed.")
         if start == 0:
