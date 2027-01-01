@@ -17,6 +17,7 @@
     var source = top10 ? 'data/publications.json' : list.dataset.source;
     var label = top10 ? 'papers' : list.dataset.label;
     var papers = [];
+    var q1 = [];
 
     document.querySelectorAll('[data-list]').forEach(function (node) {
         var on = (node.dataset.list === 'top10') === top10;
@@ -69,7 +70,9 @@
         var meta = details.appendChild(el('div', 'pub-meta'));
         meta.appendChild(el('span', 'pub-authors', p.authors));
         var venue = meta.appendChild(el('span', 'pub-journal', p.venue + ', ' + p.year));
-        venue.appendChild(el('span', 'pub-q1', top10 ? 'Top 10%' : covers ? 'Cited ' + p.cited + ' times' : 'Q1'));
+        var badge = top10 ? 'Top 10%' : covers ? 'Cited ' + p.cited + ' times' :
+            (p.quartile || (q1.indexOf(key(journal(p))) >= 0 ? 'Q1' : ''));
+        if (badge) venue.appendChild(el('span', 'pub-q1', badge));
         return box;
     }
 
@@ -121,7 +124,7 @@
         found.slice(start, start + PER_PAGE).forEach(function (p) { list.appendChild(card(p)); });
         count.textContent = found.length
             ? 'Showing ' + (start + 1) + '–' + Math.min(start + PER_PAGE, found.length) + ' of ' + found.length + ' ' + label
-            : 'No papers match your search.';
+            : (!papers.length && list.dataset.empty) ? list.dataset.empty : 'No papers match your search.';
 
         pager.textContent = '';
         if (pages < 2) return;
@@ -146,6 +149,7 @@
         return r.json();
     }).then(function (data) {
         papers = data.papers || data;
+        q1 = (data.q1_journals || []).map(key);
         if (top10) {
             var names = data.top10_journals.map(key);
             papers = papers.filter(function (p) { return names.indexOf(key(journal(p))) >= 0; });
