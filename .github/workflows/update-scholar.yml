@@ -1,0 +1,64 @@
+name: Update publications
+
+on:
+  schedule:
+    - cron: "23 20 * * 0"   # Mondays 05:23 in Seoul
+  workflow_dispatch:         # adds a "Run workflow" button in the Actions tab
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: scholar-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main            # always the latest files, even on a re-run
+
+      - name: Read Google Scholar
+        id: fetch
+        env:
+          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+          SUMMARY_FILE: ${{ runner.temp }}/summary.md
+        run: python3 scripts/update_scholar.py
+
+      - name: Skip if this same update was already declined
+        id: check
+        if: steps.fetch.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh pr list --state closed --head scholar-update --limit 50 --json body,mergedAt \
+               --jq '.[] | select(.mergedAt == null) | .body' | grep -q "fingerprint: ${{ steps.fetch.outputs.fingerprint }}"; then
+            echo "This update was closed (declined) before; not asking again."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ask for approval (pull request)
+        if: steps.fetch.outputs.changed == 'true' && steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: ${{ steps.fetch.outputs.title }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B scholar-update
+          git add data professor.html
+          git commit -m "$TITLE"
+          git push -f origin scholar-update
+          num=$(gh pr list --state open --head scholar-update --json number --jq '.[0].number')
+          if [ -n "$num" ]; then
+            gh pr edit "$num" --title "$TITLE" --body-file "${{ runner.temp }}/summary.md"
+            echo "Updated the open approval request #$num"
+          else
+            gh pr create --base main --head scholar-update --title "$TITLE" \
+              --body-file "${{ runner.temp }}/summary.md" --assignee "${{ github.repository_owner }}"
+          fi
