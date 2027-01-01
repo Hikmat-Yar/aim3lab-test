@@ -83,6 +83,15 @@ def same_paper(a, b):
     return difflib.SequenceMatcher(None, a, b).ratio() > 0.9
 
 
+def clean_venue(venue, year=None):
+    """Scholar ends the venue with the year ("..., 181, 2016"); the website adds the year itself."""
+    venue = (venue or "").strip()
+    m = re.search(r",\s*((?:19|20)\d{2})$", venue)
+    if m and (year is None or str(year) == m.group(1)):
+        venue = venue[:m.start()].rstrip(" ,")
+    return venue
+
+
 def journal(venue):
     """Journal name without volume and pages, as js/publications.js shows it."""
     return re.sub(r"\s*[\d(].*$", "", venue or "").strip(" ,")
@@ -123,7 +132,7 @@ def scholar_profile():
         for a in page:
             cid = a.get("citation_id", "")
             articles.append({"title": " ".join((a.get("title") or "").split()),
-                             "authors": a.get("authors", ""), "venue": a.get("publication", ""),
+                             "authors": a.get("authors", ""), "venue": clean_venue(a.get("publication", ""), a.get("year")),
                              "year": int(a["year"]) if str(a.get("year", "")).isdigit() else None,
                              "cited": int((a.get("cited_by") or {}).get("value") or 0),
                              "id": cid.split(":", 1)[1] if ":" in cid else cid})
@@ -151,19 +160,46 @@ def find_doi(title):
 
 # ---------------------------------------------------------------- journal quartiles (SCImago)
 SCIMAGO = "https://www.scimagojr.com/journalrank.php?out=xls"
+SCIMAGO_FILE = ROOT / "data" / "scimagojr.csv"   # optional copy, downloaded by hand from scimagojr.com
+BROWSER = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+SJR_SOURCE = ""
 
 
 def scimago_quartiles():
-    """{journal key: 'Q1'..'Q4'} from SCImago's journal list, or None if it cannot be downloaded."""
-    try:
+    """{journal key: 'Q1'..'Q4'}: from SCImago directly, else from data/scimagojr.csv, else None."""
+    global SJR_SOURCE
+    attempts = []
+    try:   # 1. Python download
         req = urllib.request.Request(SCIMAGO, headers={
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"})
+            "User-Agent": BROWSER, "Accept": "text/csv,application/vnd.ms-excel,*/*",
+            "Accept-Language": "en-US,en;q=0.9", "Referer": "https://www.scimagojr.com/journalrank.php"})
         with urllib.request.urlopen(req, timeout=180) as r:
-            text = r.read().decode("utf-8-sig", errors="replace")
-        return parse_scimago(text)
+            attempts.append(("SCImago website", r.read().decode("utf-8-sig", errors="replace")))
     except Exception as ex:  # noqa: BLE001
-        print(f"SCImago could not be downloaded ({ex}); keeping the quartiles already on the website.")
-        return None
+        print(f"SCImago download refused ({ex}).")
+    if not attempts:
+        try:   # 2. curl, which some sites treat differently
+            import subprocess
+            out = subprocess.run(["curl", "-sSL", "--max-time", "180", "-A", BROWSER,
+                                  "-e", "https://www.scimagojr.com/journalrank.php", SCIMAGO],
+                                 capture_output=True, timeout=200)
+            if out.returncode == 0:
+                attempts.append(("SCImago website", out.stdout.decode("utf-8-sig", errors="replace")))
+            else:
+                print("SCImago download with curl failed:", out.stderr.decode(errors="replace")[:200])
+        except Exception as ex:  # noqa: BLE001
+            print(f"SCImago download with curl failed ({ex}).")
+    if SCIMAGO_FILE.exists():   # 3. the copy kept in the repository
+        attempts.append(("data/scimagojr.csv", SCIMAGO_FILE.read_text("utf-8-sig", errors="replace")))
+    for source, text in attempts:
+        table = parse_scimago(text)
+        if table:
+            SJR_SOURCE = source
+            print(f"Journal quartiles from {source}: {len(table)} journals.")
+            return table
+        print(f"{source} did not contain the SCImago journal list.")
+    print("No SCImago journal list available; keeping the quartiles already on the website.")
+    return None
 
 
 def parse_scimago(text):
@@ -176,7 +212,6 @@ def parse_scimago(text):
         if title and re.fullmatch(r"Q[1-4]", q) and (row.get("Type") or "journal").strip().lower() in ("journal", "trade journal", ""):
             out.setdefault(key(title), q)
     if len(out) < 1000:
-        print(f"SCImago list looks incomplete ({len(out)} journals); keeping the quartiles already on the website.")
         return None
     return out
 
@@ -333,6 +368,13 @@ def main():
     conf_papers = by_year(added["conference"] + confs["papers"])
     n_added = len(added["journal"]) + len(added["conference"])
 
+    # 1a. remove a repeated year from venues already on the website
+    venue_fixes = 0
+    for p in papers + conf_papers:
+        v = clean_venue(p.get("venue", ""), p.get("year"))
+        if v != p.get("venue"):
+            p["venue"], venue_fixes = v, venue_fixes + 1
+
     # 1b. journal quartiles
     q1_keys = {key(j) for j in data["q1_journals"]}
     sjr = scimago_quartiles()
@@ -363,14 +405,15 @@ def main():
             p["cited"], cite_changes = a["cited"], cite_changes + 1
 
     metrics_changed = any(metrics.get(k) != old_metrics.get(k) for k in METRICS)
-    if not (n_added or cite_changes or metrics_changed or quartile_changes or first_run):
+    if not (n_added or cite_changes or metrics_changed or quartile_changes or venue_fixes or first_run):
         print("The website already matches Google Scholar.")
         output(changed="false", fingerprint="")
         return
 
     core = json.dumps({"m": {k: metrics.get(k) for k in METRICS}, "added": sorted(p["title"] for p in added["journal"] + added["conference"]),
                        "cited": sorted((p["title"], p.get("cited")) for p in highlighted),
-                       "q": sorted((p["title"], p.get("quartile") or "") for p in papers)}, sort_keys=True)
+                       "q": sorted((p["title"], p.get("quartile") or "") for p in papers),
+                       "v": venue_fixes}, sort_keys=True)
     fingerprint = hashlib.sha1(core.encode()).hexdigest()[:12]
 
     # write everything
@@ -402,10 +445,16 @@ def main():
         lines += ["", "No new papers."]
     if cite_changes:
         lines += ["", f"**Highlighted papers with new citation counts:** {cite_changes}"]
+    if venue_fixes:
+        lines += ["", f"**Repeated year removed from the journal/conference name:** {venue_fixes} papers"]
     if quartile_changes:
         lines += ["", f"**Journal quartiles set or changed (JCR Q1 list, otherwise SCImago):** {quartile_changes} papers"]
     if sjr is None:
-        lines += ["", "*SCImago could not be reached this time, so journal quartiles were left as they are.*"]
+        lines += ["", "*SCImago could not be reached this time, so journal quartiles were left as they are. "
+                  "To fix this for the whole year: on https://www.scimagojr.com/journalrank.php click **Download data**, "
+                  "rename the file to `scimagojr.csv` and upload it into the `data` folder.*"]
+    elif SJR_SOURCE:
+        lines += ["", f"*Journal quartiles: JCR Q1 list, then SCImago ({SJR_SOURCE}).*"]
     elif no_quartile:
         lines += ["", f"*{len(no_quartile)} journal(s) have no quartile in SCImago, so their papers show no Q badge.*"]
     if other:
